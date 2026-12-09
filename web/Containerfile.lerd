@@ -1,8 +1,12 @@
 FROM docker.io/library/node:26-bookworm-slim
 
-RUN npm install --global pnpm@11.28.13
+# 构建期清掉从宿主继承的代理（容器里的 127.0.0.1 连不到宿主代理），并走国内镜像
+RUN unset http_proxy https_proxy HTTP_PROXY HTTPS_PROXY ALL_PROXY all_proxy \
+ && npm config set registry https://registry.npmmirror.com \
+ && npm install --global pnpm@11.28.13
 
 CMD set -eu; \
+    unset http_proxy https_proxy HTTP_PROXY HTTPS_PROXY ALL_PROXY all_proxy; \
     stamp=node_modules/.lerd-install; \
     checksum=$(sha256sum package.json pnpm-lock.yaml pnpm-workspace.yaml); \
     if [ ! -x node_modules/.bin/vite ] || [ "$(cat "$stamp" 2>/dev/null || true)" != "$checksum" ]; then \

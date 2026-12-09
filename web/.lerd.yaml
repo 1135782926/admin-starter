@@ -1,2 +1,5 @@
+domains:
+  - web.admin-starter
+  - web.admin.starter
 container:
   port: 3006
