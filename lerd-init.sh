@@ -10,8 +10,8 @@
 #   ./lerd-init.sh --no-group      # web 用独立域名，不挂成 Laravel 的子域名
 #   ./lerd-init.sh --help
 #
-# 依赖装在宿主：composer install / pnpm install 都在 WSL 宿主跑，
-# web/ 会 bind-mount 进容器，容器里只跑 vite（不再自己装依赖）。
+# 依赖装在宿主，且在问域名之前就装好（第 2 步）：composer install / pnpm install
+# 都在 WSL 宿主跑；web/ 会 bind-mount 进容器，容器里只跑 vite（不再自己装依赖）。
 #
 # 你会被问三件事：
 #   1) 项目名称     默认 = 当前目录名（admin-starter）
@@ -108,14 +108,92 @@ ok "composer  $(composer --version 2>/dev/null | head -1 | awk '{print $1,$2,$3}
 ok "php       $(php -v 2>/dev/null | head -1 | awk '{print $1,$2}')"
 ok "node      $(node -v 2>/dev/null)"
 
-# 版本沿用仓库里已有的，没有才用默认值
-PHP_VER="$(cat "$ROOT/.php-version" 2>/dev/null | tr -d '[:space:]')"
-NODE_VER="$(cat "$ROOT/.node-version" 2>/dev/null | tr -d '[:space:]')"
+# 包管理器：必须是 WSL 原生 pnpm（Windows 版在 systemd 里跑不起来 → 502）
+PNPM=""
+if [[ -x "$LERD_BIN_DIR/pnpm" ]]; then
+  PNPM="$LERD_BIN_DIR/pnpm"
+  ok "pnpm      $PNPM（lerd 自带）"
+elif command -v pnpm >/dev/null 2>&1; then
+  PNPM="$(command -v pnpm)"
+  case "$PNPM" in
+    /mnt/*)
+      warn "pnpm 解析到 Windows 版（$PNPM），装不了依赖；请在 /etc/wsl.conf 里设 appendWindowsPath = false，或 export LERD_BIN_DIR=~/.local/share/lerd/bin"
+      PNPM=""
+      ;;
+    *) ok "pnpm      $PNPM（$("$PNPM" --version 2>/dev/null)）" ;;
+  esac
+elif command -v corepack >/dev/null 2>&1; then
+  corepack enable >/dev/null 2>&1 || true
+  corepack prepare pnpm@latest --activate >/dev/null 2>&1 || true
+  PNPM="$(command -v pnpm || true)"
+  [[ -n "$PNPM" ]] && ok "pnpm      $PNPM（$("$PNPM" --version 2>/dev/null)）" || warn "corepack 启用 pnpm 失败"
+else
+  warn "找不到 pnpm 和 corepack，前端依赖装不了"
+fi
+
+# 版本沿用仓库里已有的，没有才用默认值（文件不存在时 cat 会失败，别让 set -e 直接退出）
+PHP_VER="$(cat "$ROOT/.php-version" 2>/dev/null | tr -d '[:space:]' || true)"
+NODE_VER="$(cat "$ROOT/.node-version" 2>/dev/null | tr -d '[:space:]' || true)"
 [[ -n "$PHP_VER"  ]] || PHP_VER="$DEFAULT_PHP_VERSION"
 [[ -n "$NODE_VER" ]] || NODE_VER="$DEFAULT_NODE_VERSION"
 ok "PHP $PHP_VER / Node $NODE_VER（来自 .php-version / .node-version）"
 
-# ----------------------------- 2. 问三件事 ------------------------------------
+# ----------------------------- 2. 装依赖（宿主） -----------------------------
+# 耗时的网络操作先做完：装失败能立刻发现，之后重跑脚本改域名不用再等安装。
+step "安装依赖（都在宿主执行）"
+
+# 2.1 Laravel 骨架 / composer install
+step "Laravel 依赖"
+if [[ -f "$ROOT/artisan" ]]; then
+  ok "已是 Laravel 项目，跳过骨架创建"
+elif [[ -f "$ROOT/composer.json" ]]; then
+  ok "发现 composer.json，执行 composer install"
+  composer install --no-interaction --prefer-dist
+else
+  ok "目录里还没有 Laravel，用 composer create-project 生成骨架"
+  TMP_DIR="$(mktemp -d)"
+  trap 'rm -rf "$TMP_DIR"' EXIT
+  composer create-project laravel/laravel "$TMP_DIR/app" --no-interaction --prefer-dist
+  shopt -s dotglob nullglob
+  mv "$TMP_DIR/app"/* "$ROOT"/
+  shopt -u dotglob nullglob
+  ok "Laravel 骨架已就位"
+fi
+
+# 2.2 前端代码：没有才 clone
+step "准备前端 $WEB_DIR_NAME/"
+WEB="$ROOT/$WEB_DIR_NAME"
+if [[ -f "$WEB/package.json" && $FORCE_CLONE -eq 0 ]]; then
+  ok "$WEB_DIR_NAME/ 已有前端代码，复用（要覆盖请加 --force-clone）"
+elif [[ -n "$(ls -A "$WEB" 2>/dev/null || true)" && $FORCE_CLONE -eq 0 ]]; then
+  warn "$WEB_DIR_NAME/ 非空但没有 package.json，跳过 clone"
+else
+  rm -rf "$WEB"; mkdir -p "$WEB"
+  git clone --depth 1 "$FRONTEND_REPO" "$WEB" || die "clone 失败，检查网络或代理后重试"
+  ok "已 clone $FRONTEND_REPO"
+fi
+
+# 2.3 前端依赖：容器不再自己装，全靠宿主
+if [[ $SKIP_INSTALL -eq 0 ]]; then
+  [[ -n "$PNPM" ]] || die "pnpm 不可用，装不了前端依赖；装好 pnpm 后重试，或加 --skip-install 跳过"
+  step "安装前端依赖（pnpm install，宿主）"
+  if ( cd "$WEB" && "$PNPM" install ); then
+    ok "依赖安装完成"
+  else
+    warn "pnpm install 失败；常见原因是 ERR_PNPM_IGNORED_BUILDS，需在 pnpm-workspace.yaml 里 allowBuilds 后重试"
+  fi
+else
+  warn "--skip-install：跳过 pnpm install，依赖需自行在宿主安装"
+fi
+
+# 容器启动时会检查这个文件，缺了会直接退出并提示去宿主装依赖
+if [[ -f "$WEB/node_modules/vite/bin/vite.js" ]]; then
+  ok "web/node_modules 就绪，容器可直接启动"
+else
+  warn "找不到 $WEB/node_modules/vite/bin/vite.js；前端容器会启动失败，请先 cd $WEB && pnpm install"
+fi
+
+# ----------------------------- 3. 问三件事 ------------------------------------
 step "项目信息（回车 = 用默认值）"
 def_name="$(slugify "$(basename "$ROOT")")"
 [[ -n "$def_name" ]] || def_name="admin-starter"
@@ -145,24 +223,8 @@ WEB_LABEL="$(domain_label "$WEB_DOMAIN")"
 ok "Laravel → https://$API_DOMAIN"
 ok "web     → https://$WEB_DOMAIN"
 
-# ----------------------------- 3. Laravel ------------------------------------
-step "初始化 Laravel"
-if [[ -f "$ROOT/artisan" ]]; then
-  ok "已是 Laravel 项目，跳过骨架创建"
-elif [[ -f "$ROOT/composer.json" ]]; then
-  ok "发现 composer.json，执行 composer install"
-  composer install --no-interaction --prefer-dist
-else
-  ok "目录里还没有 Laravel，用 composer create-project 生成骨架"
-  TMP_DIR="$(mktemp -d)"
-  trap 'rm -rf "$TMP_DIR"' EXIT
-  composer create-project laravel/laravel "$TMP_DIR/app" --no-interaction --prefer-dist
-  shopt -s dotglob nullglob
-  mv "$TMP_DIR/app"/* "$ROOT"/
-  shopt -u dotglob nullglob
-  ok "Laravel 骨架已就位"
-fi
-
+# ----------------------------- 4. 配置 Laravel -------------------------------
+step "配置 Laravel"
 printf '%s\n' "$PHP_VER"  > "$ROOT/.php-version"
 printf '%s\n' "$NODE_VER" > "$ROOT/.node-version"
 
@@ -192,54 +254,6 @@ if [[ -f "$ROOT/.env" ]]; then
   if ! grep -qE '^APP_KEY=base64:' "$ROOT/.env"; then
     php artisan key:generate --force --ansi >/dev/null 2>&1 && ok "已生成 APP_KEY" || warn "key:generate 失败，稍后手动跑 php artisan key:generate"
   fi
-fi
-
-# ----------------------------- 4. 前端 web/ ----------------------------------
-step "准备前端 $WEB_DIR_NAME/"
-WEB="$ROOT/$WEB_DIR_NAME"
-if [[ -f "$WEB/package.json" && $FORCE_CLONE -eq 0 ]]; then
-  ok "$WEB_DIR_NAME/ 已有前端代码，复用（要覆盖请加 --force-clone）"
-elif [[ -n "$(ls -A "$WEB" 2>/dev/null || true)" && $FORCE_CLONE -eq 0 ]]; then
-  warn "$WEB_DIR_NAME/ 非空但没有 package.json，跳过 clone"
-else
-  rm -rf "$WEB"; mkdir -p "$WEB"
-  git clone --depth 1 "$FRONTEND_REPO" "$WEB" || die "clone 失败，检查网络或代理后重试"
-  ok "已 clone $FRONTEND_REPO"
-fi
-
-# 包管理器：必须是 WSL 原生 pnpm（Windows 版在 systemd 里跑不起来 → 502）
-step "准备 pnpm（WSL 原生）"
-if [[ -x "$LERD_BIN_DIR/pnpm" ]]; then
-  PNPM="$LERD_BIN_DIR/pnpm"
-  ok "使用 lerd 自带的 pnpm：$PNPM"
-else
-  command -v corepack >/dev/null 2>&1 || die "找不到 corepack（Node 18+ 自带），请先确认 node 是 WSL 原生"
-  corepack enable >/dev/null 2>&1 || true
-  corepack prepare pnpm@latest --activate >/dev/null 2>&1 || true
-  PNPM="$(command -v pnpm || true)"
-  [[ -n "$PNPM" ]] || die "pnpm 仍不可用，请手动安装后重试"
-  case "$PNPM" in
-    /mnt/*) die "pnpm 解析到 Windows 版（$PNPM）。请在 /etc/wsl.conf 里设 appendWindowsPath = false，或 export LERD_BIN_DIR=~/.local/share/lerd/bin" ;;
-  esac
-  ok "使用 $PNPM（$(pnpm --version)）"
-fi
-
-if [[ $SKIP_INSTALL -eq 0 ]]; then
-  step "安装前端依赖（宿主，容器不再自己装）"
-  if ( cd "$WEB" && "$PNPM" install ); then
-    ok "依赖安装完成"
-  else
-    warn "pnpm install 失败；常见原因是 ERR_PNPM_IGNORED_BUILDS，需在 pnpm-workspace.yaml 里 allowBuilds 后重试"
-  fi
-else
-  warn "--skip-install：跳过 pnpm install，依赖需自行在宿主安装"
-fi
-
-# 容器启动时会检查这个文件，缺了会直接退出并提示去宿主装依赖
-if [[ -f "$WEB/node_modules/vite/bin/vite.js" ]]; then
-  ok "web/node_modules 就绪，容器可直接启动"
-else
-  warn "找不到 $WEB/node_modules/vite/bin/vite.js；前端容器会启动失败，请先 cd $WEB && pnpm install"
 fi
 
 # ----------------------------- 5. 前端环境变量 -------------------------------
