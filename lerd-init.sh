@@ -142,13 +142,13 @@ ok "PHP $PHP_VER / Node $NODE_VER（来自 .php-version / .node-version）"
 # 耗时的网络操作先做完：装失败能立刻发现，之后重跑脚本改域名不用再等安装。
 step "安装依赖（都在宿主执行）"
 
-# 2.1 Laravel 骨架 / composer install
+# 2.1 Laravel 依赖：composer install 幂等，没东西可装时几秒就结束，
+#     所以不管骨架是否已存在都跑一次，保证 vendor/ 跟 composer.lock 一致。
 step "Laravel 依赖"
 if [[ -f "$ROOT/artisan" ]]; then
-  ok "已是 Laravel 项目，跳过骨架创建"
+  ok "已是 Laravel 项目"
 elif [[ -f "$ROOT/composer.json" ]]; then
-  ok "发现 composer.json，执行 composer install"
-  composer install --no-interaction --prefer-dist
+  ok "发现 composer.json"
 else
   ok "目录里还没有 Laravel，用 composer create-project 生成骨架"
   TMP_DIR="$(mktemp -d)"
@@ -158,6 +158,16 @@ else
   mv "$TMP_DIR/app"/* "$ROOT"/
   shopt -u dotglob nullglob
   ok "Laravel 骨架已就位"
+fi
+
+if [[ -f "$ROOT/composer.json" ]]; then
+  if [[ ! -f "$ROOT/vendor/autoload.php" ]]; then
+    ok "vendor/ 缺失，执行 composer install"
+  else
+    ok "执行 composer install（没东西可装时会直接跳过）"
+  fi
+  composer install --no-interaction --prefer-dist \
+    || warn "composer install 失败；检查网络/代理后重试：composer install"
 fi
 
 # 2.2 前端代码：没有才 clone
