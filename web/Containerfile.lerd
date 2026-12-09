@@ -1,16 +1,14 @@
 FROM docker.io/library/node:26-bookworm-slim
 
-# 构建期清掉从宿主继承的代理（容器里的 127.0.0.1 连不到宿主代理），并走国内镜像
-RUN unset http_proxy https_proxy HTTP_PROXY HTTPS_PROXY ALL_PROXY all_proxy \
- && npm config set registry https://registry.npmmirror.com \
- && npm install --global pnpm@11.28.13
+# 依赖只在宿主安装（项目目录会 bind-mount 进容器，宿主 web/node_modules 直接可见），
+# 容器里只负责跑 vite，不再执行 pnpm install。
+#   装/更新依赖：cd web && pnpm install
+# 因此这里不需要 pnpm，也不访问 npm registry，构建不依赖网络和宿主代理。
 
 CMD set -eu; \
     unset http_proxy https_proxy HTTP_PROXY HTTPS_PROXY ALL_PROXY all_proxy; \
-    stamp=node_modules/.lerd-install; \
-    checksum=$(sha256sum package.json pnpm-lock.yaml pnpm-workspace.yaml); \
-    if [ ! -x node_modules/.bin/vite ] || [ "$(cat "$stamp" 2>/dev/null || true)" != "$checksum" ]; then \
-        pnpm install --frozen-lockfile --prefer-offline; \
-        printf '%s\n' "$checksum" > "$stamp"; \
+    if [ ! -f node_modules/vite/bin/vite.js ]; then \
+        printf '\n✗ web/node_modules 缺失或没装好。\n  依赖现在由宿主安装，请在项目根目录执行：\n    cd web && pnpm install\n  然后重启容器：lerd restart\n\n' >&2; \
+        exit 1; \
     fi; \
     exec node node_modules/vite/bin/vite.js --mode lerd --host 0.0.0.0 --port 3006 --strictPort

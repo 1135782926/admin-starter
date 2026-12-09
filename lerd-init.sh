@@ -6,9 +6,12 @@
 #   ./lerd-init.sh                 # 交互式，回车即用默认值
 #   ./lerd-init.sh -y              # 全默认，不提问（脚本/CI 用）
 #   ./lerd-init.sh --force-clone   # 重新 clone 前端，覆盖 web/
-#   ./lerd-init.sh --skip-install  # 只做配置，不跑 pnpm install
+#   ./lerd-init.sh --skip-install  # 只做配置，不跑 pnpm install（依赖需自行在宿主装好）
 #   ./lerd-init.sh --no-group      # web 用独立域名，不挂成 Laravel 的子域名
 #   ./lerd-init.sh --help
+#
+# 依赖装在宿主：composer install / pnpm install 都在 WSL 宿主跑，
+# web/ 会 bind-mount 进容器，容器里只跑 vite（不再自己装依赖）。
 #
 # 你会被问三件事：
 #   1) 项目名称     默认 = 当前目录名（admin-starter）
@@ -53,7 +56,7 @@ for arg in "$@"; do
     --force-clone)   FORCE_CLONE=1 ;;
     --skip-install)  SKIP_INSTALL=1 ;;
     --no-group)      GROUP=0 ;;
-    -h|--help)       sed -n '3,25p' "$0" | sed 's/^# \{0,1\}//'; exit 0 ;;
+    -h|--help)       sed -n '3,28p' "$0" | sed 's/^# \{0,1\}//'; exit 0 ;;
     *)               die "未知参数：$arg（用 --help 查看）" ;;
   esac
 done
@@ -222,12 +225,21 @@ else
 fi
 
 if [[ $SKIP_INSTALL -eq 0 ]]; then
-  step "安装前端依赖"
+  step "安装前端依赖（宿主，容器不再自己装）"
   if ( cd "$WEB" && "$PNPM" install ); then
     ok "依赖安装完成"
   else
     warn "pnpm install 失败；常见原因是 ERR_PNPM_IGNORED_BUILDS，需在 pnpm-workspace.yaml 里 allowBuilds 后重试"
   fi
+else
+  warn "--skip-install：跳过 pnpm install，依赖需自行在宿主安装"
+fi
+
+# 容器启动时会检查这个文件，缺了会直接退出并提示去宿主装依赖
+if [[ -f "$WEB/node_modules/vite/bin/vite.js" ]]; then
+  ok "web/node_modules 就绪，容器可直接启动"
+else
+  warn "找不到 $WEB/node_modules/vite/bin/vite.js；前端容器会启动失败，请先 cd $WEB && pnpm install"
 fi
 
 # ----------------------------- 5. 前端环境变量 -------------------------------
@@ -357,9 +369,9 @@ ${C_DIM}常用命令${C_RST}
   journalctl --user -u lerd-*-web.service -n 50 --no-pager
 
 ${C_DIM}如果前端 502 / 白屏，按顺序查${C_RST}
-  1) journalctl 里是不是 env: 'pnpm': No such file or directory  → 用 lerd npm install -g pnpm
+  1) journalctl 里是不是 env: 'pnpm': No such file or directory  → 容器已不装 pnpm，确认用的是新版 Containerfile.lerd（lerd rebuild）
   2) 是不是 Blocked request ... not allowed                      → 确认 .env 里 VITE_LERD_WEB_HOST=$WEB_DOMAIN
-  3) 依赖没装好                                                   → cd $WEB && pnpm install
+  3) 依赖没装好或 lockfile 变了                                  → 宿主执行 cd $WEB && pnpm install，再 lerd restart
 
 ${C_DIM}生产部署提醒${C_RST} lerd 的 host-proxy 只用于开发；上线请 pnpm build 出 dist/ 再交给 nginx。
 EOF
