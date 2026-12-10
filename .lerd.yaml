@@ -1,3 +1,5 @@
+domains:
+  - demo3
 php_version: "8.5"
 node_version: "26"
 services:

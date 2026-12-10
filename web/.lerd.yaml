@@ -1,2 +1,4 @@
+domains:
+  - web.demo3
 container:
   port: 3006
