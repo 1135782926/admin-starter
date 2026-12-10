@@ -7,8 +7,13 @@
 #   ./lerd-init.sh -y              # 全默认，不提问（脚本/CI 用）
 #   ./lerd-init.sh --force-clone   # 重新 clone 前端，覆盖 web/
 #   ./lerd-init.sh --skip-install  # 只做配置，不跑 pnpm install（依赖需自行在宿主装好）
+#   ./lerd-init.sh --skip-db       # 跳过建库 / migrate / db:seed（只配域名和环境）
 #   ./lerd-init.sh --no-group      # web 用独立域名，不挂成 Laravel 的子域名
 #   ./lerd-init.sh --help
+#
+# 数据库初始化（第 7 步）：lerd db:create + php artisan migrate + db:seed，
+# 三步都幂等，重跑脚本不会丢数据。种子只在 APP_ENV=local|testing 时建 admin/admin。
+# admin:bootstrap 需要交互输入密码，脚本不代跑，收尾会给出命令。
 #
 # 依赖装在宿主，且在问域名之前就装好（第 2 步）：composer install / pnpm install
 # 都在 WSL 宿主跑；web/ 会 bind-mount 进容器，容器里只跑 vite（不再自己装依赖）。
@@ -49,14 +54,16 @@ warn() { printf '  %s!%s %s\n' "$C_YEL" "$C_RST" "$*"; }
 die()  { printf '\n%s✗ %s%s\n' "$C_RED" "$*" "$C_RST" >&2; exit 1; }
 
 # ----------------------------- 参数 ------------------------------------------
-ASSUME_YES=0; FORCE_CLONE=0; SKIP_INSTALL=0; GROUP=1
+ASSUME_YES=0; FORCE_CLONE=0; SKIP_INSTALL=0; SKIP_DB=0; GROUP=1
 for arg in "$@"; do
   case "$arg" in
     -y|--yes)        ASSUME_YES=1 ;;
     --force-clone)   FORCE_CLONE=1 ;;
     --skip-install)  SKIP_INSTALL=1 ;;
+    --skip-db)       SKIP_DB=1 ;;
     --no-group)      GROUP=0 ;;
-    -h|--help)       sed -n '3,28p' "$0" | sed 's/^# \{0,1\}//'; exit 0 ;;
+    # 打印文件头注释（到 set -euo pipefail 之前），不用写死行号
+    -h|--help)       awk 'NR>2 { if ($0 ~ /^set -euo pipefail/) exit; if ($0 ~ /^# =+$/) next; sub(/^# ?/, ""); print }' "$0"; exit 0 ;;
     *)               die "未知参数：$arg（用 --help 查看）" ;;
   esac
 done
@@ -258,8 +265,9 @@ if [[ ! -f "$ROOT/.env" && -f "$ROOT/.env.example" ]]; then
   ok "由 .env.example 生成 .env"
 fi
 if [[ -f "$ROOT/.env" ]]; then
+  DB_NAME="$(printf '%s' "$SLUG" | tr '-' '_')"
   set_env "$ROOT/.env" APP_URL "https://$API_DOMAIN"
-  set_env "$ROOT/.env" DB_DATABASE "$(printf '%s' "$SLUG" | tr '-' '_')"
+  set_env "$ROOT/.env" DB_DATABASE "$DB_NAME"
   ok "APP_URL=https://$API_DOMAIN"
   if ! grep -qE '^APP_KEY=base64:' "$ROOT/.env"; then
     php artisan key:generate --force --ansi >/dev/null 2>&1 && ok "已生成 APP_KEY" || warn "key:generate 失败，稍后手动跑 php artisan key:generate"
@@ -347,7 +355,41 @@ fi
 
 cd "$ROOT"
 
-# ----------------------------- 7. 重启服务 -----------------------------------
+# ----------------------------- 7. 初始化应用数据 ----------------------------
+# 建库 + 迁移 + 种子，三步都幂等：重跑脚本不会丢数据，也不会重复建菜单/账号。
+# admin:bootstrap 要交互输入两次密码（≥12 位），脚本无法代跑，只在收尾给命令。
+if [[ $SKIP_DB -eq 1 ]]; then
+  warn "--skip-db：跳过建库 / migrate / db:seed"
+elif [[ ! -f "$ROOT/artisan" ]]; then
+  warn "没有 artisan，跳过数据库初始化"
+else
+  step "初始化数据库（建库 + 迁移 + 种子）"
+
+  if ( cd "$ROOT" && lerd db:create ) >/dev/null 2>&1; then
+    ok "数据库已就绪（${DB_NAME:-见 .env 的 DB_DATABASE}）"
+  else
+    warn "lerd db:create 没成功（可能库已存在）；继续迁移，失败再手动跑 lerd db:create"
+  fi
+
+  if ( cd "$ROOT" && php artisan migrate --force --no-interaction ); then
+    ok "迁移完成"
+  else
+    warn "migrate 失败；确认数据库可连后重试：php artisan migrate --force"
+  fi
+
+  if ( cd "$ROOT" && php artisan db:seed --force --no-interaction ); then
+    APP_ENV_VALUE="$(grep -E '^[[:space:]]*APP_ENV=' "$ROOT/.env" 2>/dev/null | tail -1 | cut -d= -f2- | tr -d '[:space:]' || true)"
+    if [[ "$APP_ENV_VALUE" == "local" || "$APP_ENV_VALUE" == "testing" ]]; then
+      ok "种子完成（内置菜单 + 本地超管 admin / admin）"
+    else
+      ok "种子完成（内置菜单；APP_ENV=${APP_ENV_VALUE:-未知}，不创建账号）"
+    fi
+  else
+    warn "db:seed 失败；可手动跑 php artisan db:seed --force"
+  fi
+fi
+
+# ----------------------------- 8. 重启服务 -----------------------------------
 step "重启 lerd 服务"
 if command -v systemctl >/dev/null 2>&1 && systemctl --user list-units >/dev/null 2>&1; then
   UNITS="$(systemctl --user list-units --type=service --all --no-legend 'lerd-*' 2>/dev/null | awk '{print $1}')" || true
@@ -364,7 +406,7 @@ else
   warn "当前环境没有 systemd --user，跳过重启"
 fi
 
-# ----------------------------- 8. 收尾 ---------------------------------------
+# ----------------------------- 9. 收尾 ---------------------------------------
 SECURE_HINT=""
 if [[ -n "$WEB_SUB" && $GROUP -eq 1 ]]; then
   SECURE_HINT="   # 主站开 HTTPS，子站会跟着一起"
@@ -396,6 +438,10 @@ ${C_DIM}如果前端 502 / 白屏，按顺序查${C_RST}
   1) journalctl 里是不是 env: 'pnpm': No such file or directory  → 容器已不装 pnpm，确认用的是新版 Containerfile.lerd（lerd rebuild）
   2) 是不是 Blocked request ... not allowed                      → 确认 .env 里 VITE_LERD_WEB_HOST=$WEB_DOMAIN
   3) 依赖没装好或 lockfile 变了                                  → 宿主执行 cd $WEB && pnpm install，再 lerd restart
+
+${C_DIM}账号${C_RST}
+  本地超管 admin / admin（db:seed 创建，仅 APP_ENV=local|testing）
+  生产建超管 / 重置密码：php artisan admin:bootstrap <username>（交互输入两次密码，≥12 位）
 
 ${C_DIM}生产部署提醒${C_RST} lerd 的 host-proxy 只用于开发；上线请 pnpm build 出 dist/ 再交给 nginx。
 EOF
